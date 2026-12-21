@@ -12,10 +12,13 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="Stage 1 diagnostic telemetry for WhatsApp profile picture uploads (Live Broadcast + Root JSONL)." />
+            android:value="Stage 2: High-quality WhatsApp profile picture override (JPEG quality, luma sharpen, CropImage probe, live telemetry)." />
         <meta-data
             android:name="xposedminversion"
-            android:value="82" />
+            android:value="93" />
+        <meta-data
+            android:name="xposedsharedprefs"
+            android:value="true" />
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />
