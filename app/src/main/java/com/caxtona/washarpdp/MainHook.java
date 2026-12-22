@@ -1,6 +1,7 @@
 package com.caxtona.washarpdp;
 
 import android.app.Activity;
+import android.app.Application;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -30,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -40,6 +42,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
+    public static final String HOOK_VERSION = "3.0.0";
+
     private static final String PKG_WA = "com.whatsapp";
     private static final String PKG_WAB = "com.whatsapp.w4b";
     private static final String RECEIVER_CLASS = "com.caxtona.washarpdp.TelemetryReceiver";
@@ -47,16 +51,17 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String EXTRA_JSON = "json";
     private static final String LOG_FILE_NAME = "washarpdp_log.jsonl";
     private static final long MAX_LOG_BYTES = 262144L;
-    private static final long CROP_WINDOW_MS = 25000L;
-    private static final int MAX_EXTRAS_LEN = 1800;
+    private static final long CROP_WINDOW_MS = 60000L;
+    private static final int MAX_EXTRAS_LEN = 2000;
 
     private static final String CROP_CLASS = "com.whatsapp.crop.CropImage";
     private static final String[] LOG_ACTIVITY_KEYWORDS = new String[] {
-            "crop", "profileinfo", "capturephoto"
+            "cropimage", "profileinfo", "capturephoto"
     };
 
     private static final Object LOG_LOCK = new Object();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean LOADED_EMITTED = new AtomicBoolean(false);
     private static final Map<Bitmap, ScaleMeta> SCALED_MAP =
             Collections.synchronizedMap(new WeakHashMap<Bitmap, ScaleMeta>());
     private static final ThreadLocal<Boolean> IN_HOOK = new ThreadLocal<Boolean>() {
@@ -74,15 +79,23 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile String lastScaleSig = "";
     private static volatile long lastScaleMs = 0L;
 
+    private static final class ConfigSnapshot {
+        final PrefsConfig cfg;
+        final String prefsMode;
+
+        ConfigSnapshot(PrefsConfig cfg, String prefsMode) {
+            this.cfg = cfg;
+            this.prefsMode = prefsMode;
+        }
+    }
+
     private static final class ScaleMeta {
         final int origW;
         final int origH;
-        final String op;
 
-        ScaleMeta(int origW, int origH, String op) {
+        ScaleMeta(int origW, int origH) {
             this.origW = origW;
             this.origH = origH;
-            this.op = op;
         }
     }
 
@@ -94,7 +107,9 @@ public class MainHook implements IXposedHookLoadPackage {
         final String format;
         final int origQuality;
         final int quality;
+        final String prefsMode;
         final String caller;
+        final String note;
         final CountingOutputStream cos;
 
         CompressMeta(
@@ -105,7 +120,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 String format,
                 int origQuality,
                 int quality,
+                String prefsMode,
                 String caller,
+                String note,
                 CountingOutputStream cos
         ) {
             this.origW = origW;
@@ -115,7 +132,9 @@ public class MainHook implements IXposedHookLoadPackage {
             this.format = format;
             this.origQuality = origQuality;
             this.quality = quality;
+            this.prefsMode = prefsMode;
             this.caller = caller;
+            this.note = note;
             this.cos = cos;
         }
     }
@@ -159,9 +178,11 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         targetPkg = lpparam.packageName;
+        LOADED_EMITTED.set(false);
         initPrefs();
-        XposedBridge.log("[WaSharpDP] Stage 2 loaded in " + targetPkg);
+        XposedBridge.log("[WaSharpDP v" + HOOK_VERSION + "] loaded in " + targetPkg);
 
+        hookApplicationCreate();
         hookActivityCreate();
         hookActivityResume();
         hookCreateScaledBitmap();
@@ -174,28 +195,102 @@ public class MainHook implements IXposedHookLoadPackage {
             sharedPrefs = new XSharedPreferences(PrefsConfig.MODULE_PKG, PrefsConfig.PREFS_NAME);
         } catch (Throwable t) {
             sharedPrefs = null;
-            XposedBridge.log("[WaSharpDP] XSharedPreferences init skipped: " + t.getMessage());
+            XposedBridge.log("[WaSharpDP] XSharedPreferences init failed: " + t.getMessage());
         }
     }
 
-    private static PrefsConfig readConfig() {
+    private static ConfigSnapshot readConfig() {
         XSharedPreferences sp = sharedPrefs;
         if (sp == null) {
-            return PrefsConfig.defaults();
+            try {
+                sp = new XSharedPreferences(PrefsConfig.MODULE_PKG, PrefsConfig.PREFS_NAME);
+                sharedPrefs = sp;
+            } catch (Throwable ignored) {
+                return new ConfigSnapshot(PrefsConfig.defaults(), "DEFAULT");
+            }
         }
         try {
             sp.reload();
-            return new PrefsConfig(
+            boolean hasKeys = false;
+            try {
+                hasKeys = !sp.getAll().isEmpty();
+            } catch (Throwable ignored) {
+                hasKeys = sp.contains(PrefsConfig.KEY_ENABLED);
+            }
+            PrefsConfig cfg = new PrefsConfig(
                     sp.getBoolean(PrefsConfig.KEY_ENABLED, PrefsConfig.DEFAULT_ENABLED),
                     PrefsConfig.clamp(sp.getInt(PrefsConfig.KEY_QUALITY, PrefsConfig.DEFAULT_QUALITY), 75, 100),
                     PrefsConfig.clamp(sp.getInt(PrefsConfig.KEY_SHARPEN, PrefsConfig.DEFAULT_SHARPEN), 0, 100),
                     PrefsConfig.normalizeSize(sp.getInt(PrefsConfig.KEY_TARGET_SIZE, PrefsConfig.DEFAULT_TARGET_SIZE)),
                     sp.getBoolean(PrefsConfig.KEY_FORCE_UPSCALE, PrefsConfig.DEFAULT_FORCE_UPSCALE),
                     sp.getBoolean(PrefsConfig.KEY_SEND_TOAST, PrefsConfig.DEFAULT_SEND_TOAST),
-                    true
+                    hasKeys
             );
+            return new ConfigSnapshot(cfg, hasKeys ? "LIVE" : "DEFAULT");
         } catch (Throwable ignored) {
-            return PrefsConfig.defaults();
+            return new ConfigSnapshot(PrefsConfig.defaults(), "DEFAULT");
+        }
+    }
+
+    private static void maybeEmitLoaded(Context ctx) {
+        if (ctx != null) {
+            appCtxRef = new WeakReference<>(ctx);
+        }
+        if (ctx == null || !LOADED_EMITTED.compareAndSet(false, true)) {
+            return;
+        }
+        ConfigSnapshot snap = readConfig();
+        String note = "Q" + snap.cfg.quality
+                + " • S" + snap.cfg.sharpen + "%"
+                + " • Probe " + snap.cfg.targetSize + "px"
+                + (snap.cfg.enabled ? "" : " (BYPASS OFF)");
+        emitEvent(
+                "HOOK_LOADED",
+                snap.prefsMode,
+                "",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0L,
+                0L,
+                false,
+                snap.cfg.sharpen,
+                true,
+                "",
+                "",
+                note
+        );
+    }
+
+    private void hookApplicationCreate() {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    Application.class,
+                    "onCreate",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (Boolean.TRUE.equals(IN_HOOK.get())) {
+                                return;
+                            }
+                            IN_HOOK.set(true);
+                            try {
+                                Application app = (Application) param.thisObject;
+                                if (app != null) {
+                                    maybeEmitLoaded(app);
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                IN_HOOK.set(Boolean.FALSE);
+                            }
+                        }
+                    }
+            );
+        } catch (Throwable t) {
+            XposedBridge.log("[WaSharpDP] Application.onCreate hook failed: " + t.getMessage());
         }
     }
 
@@ -218,17 +313,22 @@ public class MainHook implements IXposedHookLoadPackage {
                                     return;
                                 }
                                 Context appCtx = act.getApplicationContext();
-                                if (appCtx != null) {
-                                    appCtxRef = new WeakReference<>(appCtx);
-                                }
+                                maybeEmitLoaded(appCtx != null ? appCtx : act);
+
                                 String name = act.getClass().getName();
                                 if (!isCropActivity(name)) {
                                     return;
                                 }
                                 lastActivity = name;
                                 lastCropActivityMs = System.currentTimeMillis();
-                                inspectAndMaybePatchCropIntent(act.getIntent(), readConfig());
-                            } catch (Throwable ignored) {
+                                ConfigSnapshot snap = readConfig();
+                                inspectAndMaybePatchCropIntent(act.getIntent(), snap);
+                                if (snap.cfg.sendToast) {
+                                    showToast("WaSharpDP v" + HOOK_VERSION + " ready (Q"
+                                            + snap.cfg.quality + " S" + snap.cfg.sharpen + "%)", Toast.LENGTH_SHORT);
+                                }
+                            } catch (Throwable t) {
+                                emitError("onCreate", t);
                             } finally {
                                 IN_HOOK.set(Boolean.FALSE);
                             }
@@ -236,15 +336,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
             );
         } catch (Throwable t) {
-            XposedBridge.log("[WaSharpDP] onCreate hook failed: " + t.getMessage());
+            XposedBridge.log("[WaSharpDP] Activity.onCreate hook failed: " + t.getMessage());
         }
     }
 
     @SuppressWarnings("deprecation")
-    private static void inspectAndMaybePatchCropIntent(Intent intent, PrefsConfig cfg) {
+    private static void inspectAndMaybePatchCropIntent(Intent intent, ConfigSnapshot snap) {
         if (intent == null) {
             return;
         }
+        PrefsConfig cfg = snap.cfg;
         Bundle extras = intent.getExtras();
         StringBuilder dump = new StringBuilder();
         StringBuilder notes = new StringBuilder();
@@ -277,7 +378,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     continue;
                 }
                 String lk = key.toLowerCase(Locale.US);
-
+                if (lk.contains("aspect")) {
+                    continue;
+                }
                 if (val instanceof Integer) {
                     int iv = (Integer) val;
                     boolean sizeKey = lk.contains("output") || lk.contains("size")
@@ -285,7 +388,6 @@ public class MainHook implements IXposedHookLoadPackage {
                             || lk.contains("crop") || lk.contains("dim");
                     boolean byteLimitKey = lk.contains("maxfile") || lk.contains("filesize")
                             || lk.contains("maxbytes") || lk.contains("byte");
-
                     if (sizeKey && iv == 640) {
                         intent.putExtra(key, cfg.targetSize);
                         appendNote(notes, key + ":640->" + cfg.targetSize);
@@ -308,6 +410,7 @@ public class MainHook implements IXposedHookLoadPackage {
         boolean patched = notes.length() > 0;
         emitEvent(
                 "INTENT",
+                snap.prefsMode,
                 "CROP_EXTRAS",
                 0,
                 0,
@@ -322,7 +425,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 true,
                 "",
                 dump.toString(),
-                patched ? notes.toString() : "no 640 int extras patched"
+                patched ? notes.toString() : "no 640 int extras matched"
         );
     }
 
@@ -344,16 +447,15 @@ public class MainHook implements IXposedHookLoadPackage {
                                     return;
                                 }
                                 Context appCtx = act.getApplicationContext();
-                                if (appCtx != null) {
-                                    appCtxRef = new WeakReference<>(appCtx);
-                                }
+                                maybeEmitLoaded(appCtx != null ? appCtx : act);
+
                                 String name = act.getClass().getName();
                                 lastActivity = name;
-                                if (isCropActivity(name)) {
+                                if (isCropActivity(name) || isProfileActivity(name)) {
                                     lastCropActivityMs = System.currentTimeMillis();
                                 }
                                 if (shouldLogActivity(name)) {
-                                    emitEvent("ACTIVITY", "", 0, 0, 0, 0, 0, 0, 0L, 0L, false, 0, true, "", "", "");
+                                    emitEvent("ACTIVITY", "", "", 0, 0, 0, 0, 0, 0, 0L, 0L, false, 0, true, "", "", "");
                                 }
                             } catch (Throwable ignored) {
                             } finally {
@@ -363,7 +465,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
             );
         } catch (Throwable t) {
-            XposedBridge.log("[WaSharpDP] onResume hook failed: " + t.getMessage());
+            XposedBridge.log("[WaSharpDP] Activity.onResume hook failed: " + t.getMessage());
         }
     }
 
@@ -452,7 +554,7 @@ public class MainHook implements IXposedHookLoadPackage {
         ScaleMeta prev = SCALED_MAP.get(src);
         int rootW = prev != null ? prev.origW : origW;
         int rootH = prev != null ? prev.origH : origH;
-        SCALED_MAP.put(res, new ScaleMeta(rootW, rootH, op));
+        SCALED_MAP.put(res, new ScaleMeta(rootW, rootH));
 
         if (origW != outW || origH != outH) {
             long now = System.currentTimeMillis();
@@ -460,8 +562,7 @@ public class MainHook implements IXposedHookLoadPackage {
             if (!sig.equals(lastScaleSig) || (now - lastScaleMs) > 400L) {
                 lastScaleSig = sig;
                 lastScaleMs = now;
-                String caller = captureCallerFrames();
-                emitEvent("SCALE", op, rootW, rootH, outW, outH, 0, 0, 0L, 0L, false, 0, true, caller, "", "");
+                emitEvent("SCALE", "", op, rootW, rootH, outW, outH, 0, 0, 0L, 0L, false, 0, true, captureCallerFrames(), "", "");
             }
         }
     }
@@ -481,7 +582,6 @@ public class MainHook implements IXposedHookLoadPackage {
                                 return;
                             }
                             IN_HOOK.set(true);
-                            Bitmap working = null;
                             Bitmap scaled = null;
                             Bitmap sharpened = null;
                             try {
@@ -497,17 +597,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
                                 int inW = bmp.getWidth();
                                 int inH = bmp.getHeight();
-                                if (Math.max(inW, inH) < 240) {
-                                    return;
-                                }
-
-                                boolean recentCrop = isRecentCrop();
-                                boolean squareJpeg = fmtObj == Bitmap.CompressFormat.JPEG
-                                        && Math.abs(inW - inH) <= 4
-                                        && inW >= 320
-                                        && inW <= 2048;
-
-                                if (!recentCrop || !squareJpeg) {
+                                if (Math.max(inW, inH) < 240 || !isRecentCrop()) {
                                     return;
                                 }
 
@@ -516,28 +606,45 @@ public class MainHook implements IXposedHookLoadPackage {
                                 int origH = meta != null ? meta.origH : inH;
                                 int origQ = (Integer) param.args[1];
                                 String caller = captureCallerFrames();
-                                PrefsConfig cfg = readConfig();
+                                ConfigSnapshot snap = readConfig();
+                                PrefsConfig cfg = snap.cfg;
+
+                                boolean isSquareJpeg = fmtObj == Bitmap.CompressFormat.JPEG
+                                        && Math.abs(inW - inH) <= 8
+                                        && inW >= 320
+                                        && inW <= 2048;
+
+                                if (!isSquareJpeg) {
+                                    CountingOutputStream cos = new CountingOutputStream(origOut);
+                                    param.args[2] = cos;
+                                    param.setObjectExtra(
+                                            "washarpdp_meta",
+                                            new CompressMeta(origW, origH, inW, inH, fmtObj.name(), origQ, origQ,
+                                                    snap.prefsMode, caller, "observed (not square JPEG 320-2048)", cos)
+                                    );
+                                    return;
+                                }
 
                                 boolean wantUpscale = cfg.enabled
                                         && cfg.forceUpscale
                                         && cfg.targetSize > Math.max(inW, inH);
                                 boolean wantSharpen = cfg.enabled && cfg.sharpen > 0;
                                 boolean wantQuality = cfg.enabled && origQ != cfg.quality;
-                                boolean shouldModify = wantUpscale || wantSharpen || wantQuality;
 
-                                if (!shouldModify) {
+                                if (!wantUpscale && !wantSharpen && !wantQuality) {
                                     CountingOutputStream cos = new CountingOutputStream(origOut);
                                     param.args[2] = cos;
                                     param.setObjectExtra(
                                             "washarpdp_meta",
-                                            new CompressMeta(origW, origH, inW, inH, fmtObj.name(), origQ, origQ, caller, cos)
+                                            new CompressMeta(origW, origH, inW, inH, fmtObj.name(), origQ, origQ,
+                                                    snap.prefsMode, caller, cfg.enabled ? "already matches target" : "bypass off", cos)
                                     );
                                     return;
                                 }
 
                                 long origBytes = measureBytes(bmp, fmtObj, origQ);
                                 StringBuilder notes = new StringBuilder();
-                                working = bmp;
+                                Bitmap working = bmp;
 
                                 if (wantUpscale) {
                                     scaled = Bitmap.createScaledBitmap(working, cfg.targetSize, cfg.targetSize, true);
@@ -567,6 +674,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
                                 emitEvent(
                                         "COMPRESS",
+                                        snap.prefsMode,
                                         fmtObj.name(),
                                         origW,
                                         origH,
@@ -596,10 +704,10 @@ public class MainHook implements IXposedHookLoadPackage {
                                             outBytes / 1024f,
                                             wantSharpen ? (" • S" + cfg.sharpen + "%") : ""
                                     );
-                                    showToast(msg);
+                                    showToast(msg, Toast.LENGTH_LONG);
                                 }
                             } catch (Throwable t) {
-                                XposedBridge.log("[WaSharpDP] compress override error: " + t.getMessage());
+                                emitError("compress_override", t);
                             } finally {
                                 if (sharpened != null && sharpened != scaled) {
                                     sharpened.recycle();
@@ -627,6 +735,7 @@ public class MainHook implements IXposedHookLoadPackage {
                                 long bytes = m.cos.getCount();
                                 emitEvent(
                                         "COMPRESS",
+                                        m.prefsMode,
                                         m.format,
                                         m.origW,
                                         m.origH,
@@ -641,7 +750,7 @@ public class MainHook implements IXposedHookLoadPackage {
                                         ok,
                                         m.caller,
                                         "",
-                                        "bypass disabled or already matching"
+                                        m.note
                                 );
                             } catch (Throwable ignored) {
                             } finally {
@@ -724,11 +833,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     int dL = ((cr - avgR) * 77 + (cg - avgG) * 150 + (cb - avgB) * 29) >> 8;
                     int boost = Math.round(dL * k);
 
-                    int nr = clampByte(cr + boost);
-                    int ng = clampByte(cg + boost);
-                    int nb = clampByte(cb + boost);
-
-                    out[idx] = a | (nr << 16) | (ng << 8) | nb;
+                    out[idx] = a | (clampByte(cr + boost) << 16) | (clampByte(cg + boost) << 8) | clampByte(cb + boost);
                 }
             }
             Bitmap res = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
@@ -744,23 +849,22 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private static int clampByte(int v) {
-        if (v < 0) {
-            return 0;
-        }
-        if (v > 255) {
-            return 255;
-        }
-        return v;
+        return v < 0 ? 0 : (v > 255 ? 255 : v);
     }
 
     private static boolean isCropActivity(String name) {
         if (name == null) {
             return false;
         }
-        if (CROP_CLASS.equals(name)) {
-            return true;
+        return CROP_CLASS.equals(name) || name.toLowerCase(Locale.US).contains("cropimage");
+    }
+
+    private static boolean isProfileActivity(String name) {
+        if (name == null) {
+            return false;
         }
-        return name.toLowerCase(Locale.US).contains("cropimage");
+        String lower = name.toLowerCase(Locale.US);
+        return lower.contains("profileinfo") || lower.contains("capturephoto");
     }
 
     private static boolean shouldLogActivity(String name) {
@@ -777,10 +881,8 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private static boolean isRecentCrop() {
-        if (isCropActivity(lastActivity)) {
-            return true;
-        }
-        return (System.currentTimeMillis() - lastCropActivityMs) <= CROP_WINDOW_MS;
+        return isCropActivity(lastActivity)
+                || (System.currentTimeMillis() - lastCropActivityMs) <= CROP_WINDOW_MS;
     }
 
     private static String captureCallerFrames() {
@@ -813,7 +915,7 @@ public class MainHook implements IXposedHookLoadPackage {
         return sb.toString();
     }
 
-    private static void showToast(final String message) {
+    private static void showToast(final String message, final int duration) {
         final Context ctx = resolveContext();
         if (ctx == null) {
             return;
@@ -822,7 +924,7 @@ public class MainHook implements IXposedHookLoadPackage {
             @Override
             public void run() {
                 try {
-                    Toast.makeText(ctx, message, Toast.LENGTH_LONG).show();
+                    Toast.makeText(ctx, message, duration).show();
                 } catch (Throwable ignored) {
                 }
             }
@@ -861,8 +963,14 @@ public class MainHook implements IXposedHookLoadPackage {
         return s.length() <= max ? s : s.substring(0, max) + "...";
     }
 
+    private static void emitError(String where, Throwable t) {
+        String msg = t == null ? "unknown" : (t.getClass().getSimpleName() + ": " + t.getMessage());
+        emitEvent("ERROR", "", where, 0, 0, 0, 0, 0, 0, 0L, 0L, false, 0, false, captureCallerFrames(), "", msg);
+    }
+
     private static void emitEvent(
             String event,
+            String prefsMode,
             String format,
             int origW,
             int origH,
@@ -886,6 +994,8 @@ public class MainHook implements IXposedHookLoadPackage {
             obj.put("ts", ts);
             obj.put("event", event);
             obj.put("pkg", targetPkg);
+            obj.put("version", HOOK_VERSION);
+            obj.put("prefsMode", prefsMode != null ? prefsMode : "");
             obj.put("activity", lastActivity);
             obj.put("format", format != null ? format : "");
             obj.put("origQuality", origQuality);
@@ -911,7 +1021,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 sendLiveBroadcast(ctx, json);
             }
 
-            XposedBridge.log("[WaSharpDP] " + event + (modified ? " [MOD]" : "")
+            XposedBridge.log("[WaSharpDP v" + HOOK_VERSION + "] " + event + (modified ? " [MOD]" : "")
                     + " " + origW + "x" + origH + "->" + outW + "x" + outH
                     + " Q" + origQuality + "->Q" + quality
                     + " " + origBytes + "B->" + bytes + "B"
