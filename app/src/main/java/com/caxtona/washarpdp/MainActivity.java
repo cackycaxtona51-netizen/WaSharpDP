@@ -42,11 +42,13 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
 
     private PrefsConfig config = PrefsConfig.defaults();
+    private LinearLayout diagCard;
     private LinearLayout controlsCard;
-    private TextView statusBanner;
     private TextView summaryText;
-    private TextView prefsPill;
     private LinearLayout eventsContainer;
+
+    private String rootStatusText = "Waiting for first root check...";
+    private int rootStatusColor = COL_MUTED;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -79,15 +81,7 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         headerRow.addView(title, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
         ));
-
-        prefsPill = makePill(
-                config.worldReadable ? "PREFS: LIVE" : "PREFS: DEFAULT",
-                config.worldReadable ? COL_EMERALD : COL_AMBER,
-                config.worldReadable ? 0xFF072920 : 0xFF2B200B
-        );
-        headerRow.addView(prefsPill);
-        headerRow.addView(spacer(6));
-        headerRow.addView(makePill("STAGE 2", COL_CYAN, 0xFF07232E));
+        headerRow.addView(makePill("v3.0.0", COL_CYAN, 0xFF07232E));
         root.addView(headerRow);
 
         summaryText = new TextView(this);
@@ -131,11 +125,22 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         btnRow.addView(clearBtn, weightLp(0));
         root.addView(btnRow, btnRowLp);
 
-        // Main scroll area (Controls + Banner + Telemetry feed)
         ScrollView scroll = new ScrollView(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
 
+        // Permanent diagnostics card (never overwritten by chip taps)
+        diagCard = new LinearLayout(this);
+        diagCard.setOrientation(LinearLayout.VERTICAL);
+        diagCard.setBackground(roundBox(COL_CARD, COL_BORDER, 16));
+        diagCard.setPadding(dp(14), dp(11), dp(14), dp(11));
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        diagLp.bottomMargin = dp(10);
+        content.addView(diagCard, diagLp);
+
+        // Controls card
         controlsCard = new LinearLayout(this);
         controlsCard.setOrientation(LinearLayout.VERTICAL);
         controlsCard.setBackground(roundBox(COL_CARD, COL_BORDER, 16));
@@ -146,19 +151,7 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         ctrlLp.bottomMargin = dp(10);
         content.addView(controlsCard, ctrlLp);
 
-        statusBanner = new TextView(this);
-        statusBanner.setTextColor(COL_MUTED);
-        statusBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        statusBanner.setTypeface(Typeface.MONOSPACE);
-        statusBanner.setPadding(dp(12), dp(8), dp(12), dp(8));
-        statusBanner.setBackground(roundBox(COL_CARD, COL_BORDER, 12));
-        statusBanner.setText("Ready. Changes apply on the very next DP upload.");
-        LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        bannerLp.bottomMargin = dp(10);
-        content.addView(statusBanner, bannerLp);
-
+        // Feed
         eventsContainer = new LinearLayout(this);
         eventsContainer.setOrientation(LinearLayout.VERTICAL);
         content.addView(eventsContainer, new LinearLayout.LayoutParams(
@@ -174,7 +167,7 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
 
         setContentView(root);
         renderControls();
-        renderEvents();
+        renderAll();
     }
 
     @Override
@@ -183,7 +176,7 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         TelemetryStore.addListener(this);
         config = PrefsConfig.load(getApplicationContext());
         renderControls();
-        renderEvents();
+        renderAll();
         syncFromRoot(false);
     }
 
@@ -201,34 +194,94 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
 
     @Override
     public void onEventsChanged() {
-        renderEvents();
+        renderAll();
     }
 
-    private void updateConfig(PrefsConfig next) {
+    private void updateConfig(PrefsConfig next, String toastMsg) {
         boolean world = PrefsConfig.save(getApplicationContext(), next);
         config = new PrefsConfig(
                 next.enabled, next.quality, next.sharpen, next.targetSize,
                 next.forceUpscale, next.sendToast, world
         );
-        prefsPill.setText(world ? "PREFS: LIVE" : "PREFS: DEFAULT");
-        prefsPill.setTextColor(world ? COL_EMERALD : COL_AMBER);
-        prefsPill.setBackground(roundBox(
-                world ? 0xFF072920 : 0xFF2B200B,
-                (world ? COL_EMERALD : COL_AMBER) & 0x55FFFFFF,
-                99
-        ));
         renderControls();
-        if (world) {
-            setStatus("Saved live: Q" + config.quality + " • Sharpen " + config.sharpen + "% • Probe " + config.targetSize + "px", COL_EMERALD);
-        } else {
-            setStatus("Enable WaSharpDP in LSPosed/Vector to activate live prefs (defaults Q98 / S35% active).", COL_AMBER);
+        renderDiagnostics(TelemetryStore.getEvents(getApplicationContext()));
+        Toast.makeText(this, world ? toastMsg : "Saved locally (enable module in Vector for live prefs)", Toast.LENGTH_SHORT).show();
+    }
+
+    private void renderDiagnostics(List<TelemetryEvent> events) {
+        diagCard.removeAllViews();
+
+        String latestV3Pkg = "";
+        boolean sawV3 = false;
+        boolean sawOldOnly = false;
+        int liveCount = 0;
+
+        for (int i = 0; i < events.size(); i++) {
+            TelemetryEvent ev = events.get(i);
+            if ("LIVE".equals(ev.delivery)) {
+                liveCount++;
+            }
+            if (MainHook.HOOK_VERSION.equals(ev.version)) {
+                if (!sawV3) {
+                    sawV3 = true;
+                    latestV3Pkg = "com.whatsapp.w4b".equals(ev.pkg) ? "WAB" : "WA";
+                }
+            } else {
+                sawOldOnly = true;
+            }
         }
+
+        String hookVal;
+        int hookCol;
+        if (sawV3) {
+            hookVal = "v3.0.0 ACTIVE (" + latestV3Pkg + ")";
+            hookCol = COL_EMERALD;
+        } else if (sawOldOnly) {
+            hookVal = "OLD LOG ONLY — toggle & force-stop WA";
+            hookCol = COL_AMBER;
+        } else {
+            hookVal = "NOT SEEN — open WhatsApp once";
+            hookCol = COL_AMBER;
+        }
+
+        diagCard.addView(makeDiagRow("WA HOOK", hookVal, hookCol));
+        diagCard.addView(makeDiagRow(
+                "PREFS",
+                config.worldReadable ? "LIVE (shared to WA)" : "DEFAULT (toggle in Vector)",
+                config.worldReadable ? COL_EMERALD : COL_AMBER
+        ));
+        diagCard.addView(makeDiagRow("ROOT SYNC", rootStatusText, rootStatusColor));
+        diagCard.addView(makeDiagRow(
+                "LIVE BC",
+                liveCount > 0 ? ("ACTIVE (" + liveCount + " received)") : "STANDBY (Root handles sync)",
+                liveCount > 0 ? COL_EMERALD : COL_MUTED
+        ));
+    }
+
+    private View makeDiagRow(String label, String value, int valueColor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(2), 0, dp(2));
+
+        TextView k = new TextView(this);
+        k.setText(label);
+        k.setTextColor(COL_MUTED);
+        k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        k.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        row.addView(k, new LinearLayout.LayoutParams(dp(74), LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTextColor(valueColor);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        v.setTypeface(Typeface.MONOSPACE);
+        row.addView(v, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
     }
 
     private void renderControls() {
         controlsCard.removeAllViews();
 
-        // Top toggle row
         LinearLayout topToggles = new LinearLayout(this);
         topToggles.setOrientation(LinearLayout.HORIZONTAL);
         topToggles.addView(makeToggleChip(
@@ -238,10 +291,11 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
+                        boolean nextEn = !config.enabled;
                         updateConfig(new PrefsConfig(
-                                !config.enabled, config.quality, config.sharpen,
+                                nextEn, config.quality, config.sharpen,
                                 config.targetSize, config.forceUpscale, config.sendToast, config.worldReadable
-                        ));
+                        ), nextEn ? "Bypass ON" : "Bypass OFF (observe only)");
                     }
                 }
         ), weightLp(dp(6)));
@@ -253,16 +307,16 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
+                        boolean nextT = !config.sendToast;
                         updateConfig(new PrefsConfig(
                                 config.enabled, config.quality, config.sharpen,
-                                config.targetSize, config.forceUpscale, !config.sendToast, config.worldReadable
-                        ));
+                                config.targetSize, config.forceUpscale, nextT, config.worldReadable
+                        ), nextT ? "In-WA Toast ON" : "In-WA Toast OFF");
                     }
                 }
         ), weightLp(0));
         controlsCard.addView(topToggles);
 
-        // JPEG Quality row
         controlsCard.addView(makeLabel("JPEG QUALITY (REPLACES WHATSAPP Q75)"));
         LinearLayout qRow = new LinearLayout(this);
         qRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -279,15 +333,14 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
                             updateConfig(new PrefsConfig(
                                     config.enabled, q, config.sharpen,
                                     config.targetSize, config.forceUpscale, config.sendToast, config.worldReadable
-                            ));
+                            ), "Quality set to Q" + q);
                         }
                     }
             ), weightLp(i < qs.length - 1 ? dp(5) : 0));
         }
         controlsCard.addView(qRow);
 
-        // Sharpen row
-        controlsCard.addView(makeLabel("LUMA MICRO-SHARPEN (SURVIVES SERVER RE-ENCODE)"));
+        controlsCard.addView(makeLabel("LUMA MICRO-SHARPEN"));
         LinearLayout sRow = new LinearLayout(this);
         sRow.setOrientation(LinearLayout.HORIZONTAL);
         final int[] ss = new int[] { 0, 20, 35, 55 };
@@ -304,15 +357,14 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
                             updateConfig(new PrefsConfig(
                                     config.enabled, config.quality, s,
                                     config.targetSize, config.forceUpscale, config.sendToast, config.worldReadable
-                            ));
+                            ), "Sharpen " + (s == 0 ? "OFF" : s + "%"));
                         }
                     }
             ), weightLp(i < ss.length - 1 ? dp(5) : 0));
         }
         controlsCard.addView(sRow);
 
-        // Target Size Probe row
-        controlsCard.addView(makeLabel("CROPINTENT RESOLUTION PROBE"));
+        controlsCard.addView(makeLabel("RESOLUTION PROBE"));
         LinearLayout rRow = new LinearLayout(this);
         rRow.setOrientation(LinearLayout.HORIZONTAL);
         final int[] sizes = new int[] { 640, 720, 1080 };
@@ -329,14 +381,13 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
                             updateConfig(new PrefsConfig(
                                     config.enabled, config.quality, config.sharpen,
                                     sz, config.forceUpscale, config.sendToast, config.worldReadable
-                            ));
+                            ), "Probe set to " + sz + "px");
                         }
                     }
             ), weightLp(i < sizes.length - 1 ? dp(5) : 0));
         }
         controlsCard.addView(rRow);
 
-        // Upscale fallback toggle (only matters when targetSize > 640 and CropImage didn't resize)
         LinearLayout upRow = new LinearLayout(this);
         upRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
@@ -350,14 +401,33 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
+                        boolean nextUp = !config.forceUpscale;
+                        String msg = (nextUp && config.targetSize == 640)
+                                ? "ON — switch probe to 720 or 1080 to upscale"
+                                : (nextUp ? "Force upscale ON" : "Force upscale OFF");
                         updateConfig(new PrefsConfig(
                                 config.enabled, config.quality, config.sharpen,
-                                config.targetSize, !config.forceUpscale, config.sendToast, config.worldReadable
-                        ));
+                                config.targetSize, nextUp, config.sendToast, config.worldReadable
+                        ), msg);
                     }
                 }
         ), new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         controlsCard.addView(upRow, upLp);
+
+        TextView ruleNote = new TextView(this);
+        ruleNote.setTextColor(config.enabled ? COL_EMERALD : COL_MUTED);
+        ruleNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        ruleNote.setTypeface(Typeface.MONOSPACE);
+        ruleNote.setPadding(0, dp(8), 0, 0);
+        if (!config.enabled) {
+            ruleNote.setText("Next DP: observe only (no override).");
+        } else {
+            String upNote = (config.forceUpscale && config.targetSize > 640)
+                    ? (" • upscale→" + config.targetSize)
+                    : (config.targetSize > 640 ? " • intent probe" : "");
+            ruleNote.setText("Next DP: Q" + config.quality + " • Sharpen " + config.sharpen + "%" + upNote);
+        }
+        controlsCard.addView(ruleNote);
     }
 
     private TextView makeLabel(String text) {
@@ -408,9 +478,10 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         if (!syncing.compareAndSet(false, true)) {
             return;
         }
-        if (userTriggered) {
-            setStatus("Reading WhatsApp JSONL via root...", COL_CYAN);
-        }
+        rootStatusText = "Checking root logs...";
+        rootStatusColor = COL_CYAN;
+        renderDiagnostics(TelemetryStore.getEvents(getApplicationContext()));
+
         final Context appCtx = getApplicationContext();
         executor.execute(new Runnable() {
             @Override
@@ -422,12 +493,32 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
                     public void run() {
                         syncing.set(false);
                         if (!res.rootOk) {
-                            setStatus(res.message + " (Live Broadcast active)", COL_AMBER);
-                        } else if (added > 0) {
-                            setStatus("Root sync complete: +" + added + " new event(s).", COL_EMERALD);
-                            renderEvents();
-                        } else if (userTriggered) {
-                            setStatus("Root synced: no new events (" + res.lines.size() + " raw lines).", COL_MUTED);
+                            rootStatusText = "DENIED: " + res.message;
+                            rootStatusColor = COL_DANGER;
+                        } else if (!res.waExists && !res.wabExists) {
+                            rootStatusText = "OK • no WA log file yet";
+                            rootStatusColor = COL_AMBER;
+                        } else {
+                            StringBuilder sb = new StringBuilder("OK");
+                            if (res.waExists) {
+                                sb.append(String.format(Locale.US, " • WA %.1f KB", res.waBytes / 1024f));
+                            }
+                            if (res.wabExists) {
+                                sb.append(String.format(Locale.US, " • WAB %.1f KB", res.wabBytes / 1024f));
+                            }
+                            if (added > 0) {
+                                sb.append(" (+" + added + ")");
+                            }
+                            rootStatusText = sb.toString();
+                            rootStatusColor = COL_EMERALD;
+                        }
+                        renderAll();
+                        if (userTriggered) {
+                            Toast.makeText(
+                                    MainActivity.this,
+                                    res.rootOk ? ("Synced: +" + added + " new event(s)") : ("Root failed: " + res.message),
+                                    Toast.LENGTH_SHORT
+                            ).show();
                         }
                     }
                 });
@@ -437,17 +528,24 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
 
     private void clearLogs() {
         TelemetryStore.clearAll(getApplicationContext());
-        setStatus("Cleared local history; clearing root logs...", COL_MUTED);
+        rootStatusText = "Clearing root logs...";
+        rootStatusColor = COL_MUTED;
+        renderAll();
         executor.execute(new Runnable() {
             @Override
             public void run() {
-                final boolean ok = RootLogReader.clearAll();
+                final String err = RootLogReader.clearAll();
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        setStatus(ok ? "All local and root JSONL logs cleared."
-                                : "Local logs cleared (root clear skipped).", ok ? COL_EMERALD : COL_AMBER);
-                        renderEvents();
+                        if (err == null) {
+                            rootStatusText = "OK • logs cleared";
+                            rootStatusColor = COL_EMERALD;
+                        } else {
+                            rootStatusText = "Clear failed: " + err;
+                            rootStatusColor = COL_AMBER;
+                        }
+                        renderAll();
                     }
                 });
             }
@@ -478,22 +576,18 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         }
     }
 
-    private void setStatus(String msg, int color) {
-        statusBanner.setText(msg);
-        statusBanner.setTextColor(color);
-    }
-
-    private void renderEvents() {
+    private void renderAll() {
         List<TelemetryEvent> events = TelemetryStore.getEvents(getApplicationContext());
-        int liveCount = 0;
+        renderDiagnostics(events);
+
         int modCount = 0;
+        int liveCount = 0;
         for (int i = 0; i < events.size(); i++) {
-            TelemetryEvent ev = events.get(i);
-            if ("LIVE".equals(ev.delivery)) {
-                liveCount++;
-            }
-            if (ev.modified) {
+            if (events.get(i).modified) {
                 modCount++;
+            }
+            if ("LIVE".equals(events.get(i).delivery)) {
+                liveCount++;
             }
         }
         summaryText.setText(String.format(
@@ -509,7 +603,6 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
             eventsContainer.addView(buildEmptyCard());
             return;
         }
-
         for (int i = 0; i < events.size(); i++) {
             View card = buildEventCard(events.get(i));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -527,7 +620,7 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         card.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         TextView heading = new TextView(this);
-        heading.setText("No uploads captured yet");
+        heading.setText("No events yet");
         heading.setTextColor(COL_TEXT);
         heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
@@ -538,17 +631,20 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         steps.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         steps.setPadding(0, dp(8), 0, 0);
         steps.setText(
-                "1. Force-stop WhatsApp after updating WaSharpDP\n"
-                        + "2. Upload a crisp square profile photo\n"
-                        + "3. Watch the live Toast + MODIFIED card appear here\n"
-                        + "4. Tap Copy All to share INTENT extras + caller trace"
+                "1. Toggle WaSharpDP OFF -> ON in Vector/LSPosed\n"
+                        + "2. Grant WaSharpDP root in Magisk -> Superuser\n"
+                        + "3. Force-stop WhatsApp, then open WhatsApp once\n"
+                        + "4. Reopen WaSharpDP — WA HOOK should turn v3.0.0 ACTIVE\n"
+                        + "5. Upload a profile photo & tap Copy All"
         );
         card.addView(steps);
         return card;
     }
 
     private View buildEventCard(final TelemetryEvent ev) {
-        int cardBorder = ev.modified ? (COL_EMERALD & 0x88FFFFFF) : COL_BORDER;
+        int cardBorder = "ERROR".equals(ev.event) ? (COL_DANGER & 0xAAFFFFFF)
+                : (ev.modified ? (COL_EMERALD & 0x88FFFFFF) : COL_BORDER);
+
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(roundBox(COL_CARD, cardBorder, 16));
@@ -569,10 +665,21 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         badges.addView(makePill(ev.delivery, isLive ? COL_EMERALD : COL_CYAN, isLive ? 0xFF072920 : 0xFF07232E));
         badges.addView(spacer(5));
 
-        int typeColor = "COMPRESS".equals(ev.event) ? COL_EMERALD
-                : ("INTENT".equals(ev.event) || "SCALE".equals(ev.event) ? COL_CYAN : COL_AMBER);
-        int typeBg = "COMPRESS".equals(ev.event) ? 0xFF0A241E
-                : ("INTENT".equals(ev.event) || "SCALE".equals(ev.event) ? 0xFF0A2029 : 0xFF2B200B);
+        int typeColor;
+        int typeBg;
+        if ("COMPRESS".equals(ev.event) || "HOOK_LOADED".equals(ev.event)) {
+            typeColor = COL_EMERALD;
+            typeBg = 0xFF0A241E;
+        } else if ("ERROR".equals(ev.event)) {
+            typeColor = COL_DANGER;
+            typeBg = 0xFF2B1016;
+        } else if ("INTENT".equals(ev.event) || "SCALE".equals(ev.event)) {
+            typeColor = COL_CYAN;
+            typeBg = 0xFF0A2029;
+        } else {
+            typeColor = COL_AMBER;
+            typeBg = 0xFF2B200B;
+        }
         badges.addView(makePill(ev.event, typeColor, typeBg));
 
         if (ev.modified) {
@@ -615,9 +722,13 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
             } else {
                 bPart = String.format(Locale.US, "%.1f KB", ev.bytes / 1024f);
             }
-            metric.setText(dims + "  •  " + qPart + "  •  " + bPart + (ev.success ? "" : " [FAIL]"));
+            metric.setText(dims + "  •  " + ev.format + " " + qPart + "  •  " + bPart + (ev.success ? "" : " [FAIL]"));
+        } else if ("HOOK_LOADED".equals(ev.event)) {
+            metric.setText("Hook v" + ev.version + " active  •  prefs: " + ev.prefsMode);
         } else if ("INTENT".equals(ev.event)) {
             metric.setText("CropImage Intent Extras" + (ev.modified ? "  •  PATCHED" : ""));
+        } else if ("ERROR".equals(ev.event)) {
+            metric.setText("Error in " + ev.format);
         } else if ("SCALE".equals(ev.event)) {
             metric.setText(ev.origW + "×" + ev.origH + " → " + ev.outW + "×" + ev.outH + "  •  " + ev.format);
         } else {
@@ -636,6 +747,13 @@ public class MainActivity extends Activity implements TelemetryStore.Listener {
         detailsBox.setPadding(dp(10), dp(8), dp(10), dp(8));
 
         StringBuilder d = new StringBuilder();
+        if (!ev.version.isEmpty()) {
+            d.append("ver: ").append(ev.version);
+            if (!ev.prefsMode.isEmpty()) {
+                d.append("  •  prefsMode: ").append(ev.prefsMode);
+            }
+            d.append('\n');
+        }
         d.append("act: ").append(ev.activity.isEmpty() ? "(none)" : ev.activity);
         if (!ev.note.isEmpty()) {
             d.append("\nnote: ").append(ev.note);
