@@ -60,7 +60,6 @@ public class MainHook implements IXposedHookLoadPackage {
     };
 
     private static final Object LOG_LOCK = new Object();
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean LOADED_EMITTED = new AtomicBoolean(false);
     private static final Map<Bitmap, ScaleMeta> SCALED_MAP =
             Collections.synchronizedMap(new WeakHashMap<Bitmap, ScaleMeta>());
@@ -920,7 +919,11 @@ public class MainHook implements IXposedHookLoadPackage {
         if (ctx == null) {
             return;
         }
-        MAIN.post(new Runnable() {
+        final Looper mainLooper = Looper.getMainLooper();
+        if (mainLooper == null) {
+            return;
+        }
+        new Handler(mainLooper).post(new Runnable() {
             @Override
             public void run() {
                 try {
