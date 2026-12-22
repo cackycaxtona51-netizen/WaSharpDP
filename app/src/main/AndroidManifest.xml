@@ -12,7 +12,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="Stage 2: High-quality WhatsApp profile picture override (JPEG quality, luma sharpen, CropImage probe, live telemetry)." />
+            android:value="v3.0.0: High-quality WhatsApp profile picture override with hook heartbeat and diagnostics." />
         <meta-data
             android:name="xposedminversion"
             android:value="93" />
