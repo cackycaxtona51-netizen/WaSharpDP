@@ -11,6 +11,8 @@ public final class TelemetryEvent {
     public final String delivery;
     public final String event;
     public final String pkg;
+    public final String version;
+    public final String prefsMode;
     public final String activity;
     public final String format;
     public final int origQuality;
@@ -36,6 +38,8 @@ public final class TelemetryEvent {
             String delivery,
             String event,
             String pkg,
+            String version,
+            String prefsMode,
             String activity,
             String format,
             int origQuality,
@@ -60,6 +64,8 @@ public final class TelemetryEvent {
         this.delivery = delivery;
         this.event = event;
         this.pkg = pkg;
+        this.version = version;
+        this.prefsMode = prefsMode;
         this.activity = activity;
         this.format = format;
         this.origQuality = origQuality;
@@ -85,7 +91,7 @@ public final class TelemetryEvent {
             return null;
         }
         String trimmed = line.trim();
-        if (trimmed.isEmpty() || trimmed.length() > MAX_LINE_LEN) {
+        if (trimmed.isEmpty() || trimmed.length() > MAX_LINE_LEN || !trimmed.startsWith("{")) {
             return null;
         }
         try {
@@ -95,10 +101,12 @@ public final class TelemetryEvent {
                 return null;
             }
             String event = obj.optString("event", "");
-            if (!"ACTIVITY".equals(event)
+            if (!"HOOK_LOADED".equals(event)
+                    && !"ACTIVITY".equals(event)
                     && !"INTENT".equals(event)
                     && !"SCALE".equals(event)
-                    && !"COMPRESS".equals(event)) {
+                    && !"COMPRESS".equals(event)
+                    && !"ERROR".equals(event)) {
                 return null;
             }
             long ts = obj.optLong("ts", 0L);
@@ -124,6 +132,8 @@ public final class TelemetryEvent {
                     delivery,
                     event,
                     pkg,
+                    obj.optString("version", ""),
+                    obj.optString("prefsMode", ""),
                     obj.optString("activity", ""),
                     obj.optString("format", ""),
                     origQ,
